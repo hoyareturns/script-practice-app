@@ -1,6 +1,7 @@
 'use strict';
 /* 대본 연습 앱
- * - 대본 묶음(pack.json + 대사별 mp3)을 비공개 GitHub 저장소에서 받아 폰 안(Cache Storage)에 저장한다.
+ * - 대본 묶음(pack.json + 대사별 mp3)은 암호화되어 앱과 같은 주소의 data/ 에 있다.
+ *   암호를 한 번 넣으면 받아서 풀고 폰 안(Cache Storage)에 저장한다.
  * - 대사를 누르면 미리 만들어 둔 영어 음성을 바로 재생한다. 인터넷이 없어도 된다.
  * - 컴퓨터에서 시험할 때(localhost)는 저장소의 ../packs/ 에서 바로 읽는다.
  */
@@ -17,10 +18,8 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem('sp.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { localStorage.setItem('sp.' + k, JSON.stringify(v)); },
 };
-const settings = Object.assign(
-  { repo: 'hoyareturns/Eng_Skill_Up', branch: 'main', token: '', source: isLocal ? 'local' : 'github' },
-  store.get('settings', {}),
-);
+const settings = Object.assign({ password: '', source: isLocal ? 'local' : 'web' }, store.get('settings', {}));
+if (settings.source === 'github') settings.source = 'web'; // 예전 방식(GitHub 키) 설정에서 넘어온 경우
 let installed = store.get('installed', {}); // id → {title, subtitle, version, files}
 const opts = Object.assign(
   { mode: 'ko', showAct: true, cont: true, repeat: 1, speed: 1, myTurn: 'wait', gap: 0.4 },
@@ -51,23 +50,53 @@ function setBar(title, { back = false, actions = '' } = {}) {
 
 // ------------------------------------------------------------ 받아 오기 (GitHub 또는 컴퓨터)
 
-function errText(status) {
-  return { 401: 'GitHub 키가 틀렸거나 만료됨', 403: '권한 없음 또는 요청이 너무 많음', 404: '파일이나 저장소를 찾을 수 없음' }[status] || '받기 실패';
+/* 암호 풀기: PBKDF2-SHA256(암호, salt) → AES-256-GCM. 파일 = 12바이트 nonce + 암호문 (tools/publish_packs.py 와 짝) */
+let keyState = null; // { pw, key, salt }
+const b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+async function unseal(key, buf) {
+  const u = new Uint8Array(buf);
+  return crypto.subtle.decrypt({ name: 'AES-GCM', iv: u.slice(0, 12) }, key, u.slice(12));
+}
+async function getKey(pw = settings.password) {
+  if (keyState && keyState.pw === pw) return keyState;
+  if (!window.crypto?.subtle) throw new Error('이 브라우저에서는 암호를 풀 수 없습니다 (크롬으로 열어 주세요).');
+  const res = await fetch('data/keyinfo.json', { cache: 'no-store' });
+  if (!res.ok) throw new Error(`대본 정보를 받지 못했습니다 (${res.status}). 인터넷 연결을 확인해 주세요.`);
+  const info = await res.json();
+  const salt = b64(info.salt);
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: info.iter, hash: 'SHA-256' },
+    base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  try { await unseal(key, b64(info.check)); } catch { throw new Error('암호가 맞지 않습니다.'); }
+  keyState = { pw, key, salt };
+  return keyState;
+}
+async function dirName(salt, id) {
+  const idb = new TextEncoder().encode(id);
+  const buf = new Uint8Array(salt.length + idb.length); buf.set(salt); buf.set(idb, salt.length);
+  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', buf));
+  return [...h].map((x) => x.toString(16).padStart(2, '0')).join('').slice(0, 12);
 }
 async function remote(path, as = 'json') {
-  let res;
-  if (settings.source === 'local') {
-    res = await fetch(`../packs/${path}`, { cache: 'no-store' });
-  } else {
-    if (!settings.token) throw new Error('설정에서 GitHub 키를 먼저 넣어 주세요.');
-    const p = path.split('/').map(encodeURIComponent).join('/');
-    res = await fetch(`https://api.github.com/repos/${settings.repo}/contents/packs/${p}?ref=${encodeURIComponent(settings.branch)}`, {
-      headers: { Authorization: `Bearer ${settings.token}`, Accept: 'application/vnd.github.raw+json' },
-      cache: 'no-store',
-    });
+  if (settings.source === 'local') { // 컴퓨터에서 시험: 저장소의 packs/ 를 그대로 읽는다
+    const res = await fetch(`../packs/${path}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`받기 실패 (${res.status}, ${path})`);
+    return as === 'json' ? res.json() : res.blob();
   }
-  if (!res.ok) throw new Error(`${errText(res.status)} (${res.status}, ${path})`);
-  return as === 'json' ? res.json() : res.blob();
+  if (!settings.password) throw new Error('⚙ 설정에서 암호를 먼저 넣어 주세요.');
+  const { key, salt } = await getKey();
+  let file;
+  if (path === 'index.json') file = 'index.bin';
+  else {
+    const m = path.match(/^([^/]+)\/(pack\.json|audio\/(.+)\.mp3)$/);
+    if (!m) throw new Error('알 수 없는 파일: ' + path);
+    const d = await dirName(salt, m[1]);
+    file = m[2] === 'pack.json' ? `${d}/pack.bin` : `${d}/a/${m[3]}.bin`;
+  }
+  const res = await fetch(`data/${file}`, { cache: 'no-store' });
+  if (!res.ok) throw new Error(`받기 실패 (${res.status}, ${path})`);
+  const plain = await unseal(key, await res.arrayBuffer());
+  return as === 'json' ? JSON.parse(new TextDecoder().decode(plain)) : new Blob([plain], { type: 'audio/mpeg' });
 }
 async function retry(fn, n = 4) {
   for (let i = 0; ; i++) {
@@ -133,7 +162,7 @@ async function viewHome() {
   const ids = Object.keys(installed);
   if (!ids.length) {
     $('#view').innerHTML = `<div class="wrap"><div class="empty">아직 받은 대본이 없습니다.<br>위의 <b>대본 받기</b>를 눌러 주세요.<br><br>
-      ${settings.source === 'github' && !settings.token ? '처음이라면 먼저 ⚙ 설정에서 GitHub 키를 넣어 주세요.' : ''}</div></div>`;
+      ${settings.source === 'web' && !settings.password ? '처음이라면 먼저 오른쪽 위 ⚙ 설정에서 <b>암호</b>를 넣어 주세요.' : ''}</div></div>`;
     return;
   }
   $('#view').innerHTML = `<div class="wrap">${ids.map((id) => {
@@ -144,7 +173,7 @@ async function viewHome() {
       <div class="meta">${esc(p.subtitle || '')} · 음성 ${p.files - 1}개${pos ? ` · 마지막 위치 ${pos}번 대사` : ''}</div>
       <div class="btns"><button class="btn" data-go="#/play/${encodeURIComponent(id)}">${pos ? '이어서 연습' : '연습 시작'}</button></div></div>`;
   }).join('')}</div>`;
-  if (!remoteIndex && (settings.source === 'local' || settings.token)) {
+  if (!remoteIndex && (settings.source === 'local' || settings.password)) {
     remote('index.json').then((ix) => { remoteIndex = ix; if (location.hash === '' || location.hash === '#/') viewHome(); }).catch(() => {});
   }
 }
@@ -200,31 +229,26 @@ function viewSettings() {
   setBar('설정', { back: true });
   $('#view').innerHTML = `<div class="wrap"><div class="card">
     <label class="field">대본을 받을 곳</label>
-    <select id="sSource"><option value="github">GitHub 비공개 저장소</option><option value="local">이 컴퓨터 (시험용)</option></select>
-    <label class="field">저장소 (사용자/저장소)</label>
-    <input id="sRepo" type="text" autocapitalize="off" autocomplete="off" spellcheck="false" value="${esc(settings.repo)}">
-    <label class="field">브랜치</label>
-    <input id="sBranch" type="text" autocapitalize="off" autocomplete="off" spellcheck="false" value="${esc(settings.branch)}">
-    <label class="field">GitHub 키 (읽기 전용 토큰)</label>
-    <input id="sToken" type="password" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="github_pat_…" value="${esc(settings.token)}">
-    <div class="help">GitHub → Settings → Developer settings → Fine-grained tokens 에서 이 저장소만 고르고,
-      Repository permissions 의 <b>Contents: Read-only</b> 만 켜서 만든 키를 붙여 넣으세요. 키는 이 폰에만 저장됩니다.</div>
-    <div class="btns"><button class="btn" id="sSave">저장하고 연결 시험</button></div>
+    <select id="sSource"><option value="web">인터넷 (암호로 받기)</option><option value="local">이 컴퓨터 (시험용)</option></select>
+    <label class="field">암호</label>
+    <input id="sPw" type="text" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="영어 소문자·숫자 8자리" value="${esc(settings.password)}">
+    <div class="help">대본은 암호화되어 있어서 이 암호가 있어야 받을 수 있습니다. 한 번 넣으면 이 폰에 기억됩니다.</div>
+    <div class="btns"><button class="btn" id="sSave">저장하고 확인</button></div>
   </div>
   <div class="card"><div class="meta">폰에 저장된 대본: ${Object.keys(installed).length}개<span id="sUsage"></span></div></div></div>`;
   $('#sSource').value = settings.source;
   navigator.storage?.estimate?.().then((e) => { $('#sUsage') && ($('#sUsage').textContent = ` · 사용 중 ${mb(e.usage || 0)}`); });
   $('#sSave').onclick = async () => {
     settings.source = $('#sSource').value;
-    settings.repo = $('#sRepo').value.trim();
-    settings.branch = $('#sBranch').value.trim() || 'main';
-    settings.token = $('#sToken').value.trim();
+    settings.password = $('#sPw').value.trim().toLowerCase();
     store.set('settings', settings);
+    const btn = $('#sSave'); btn.disabled = true; btn.textContent = '확인 중…';
     try {
       const ix = await remote('index.json');
       remoteIndex = ix;
-      toast(`연결 성공 · 대본 ${ix.packs.length}개`);
-    } catch (e) { toast(e.message, 5000); }
+      toast(`확인 완료 · 받을 수 있는 대본 ${ix.packs.length}개`);
+      location.hash = '#/library';
+    } catch (e) { toast(e.message, 5000); btn.disabled = false; btn.textContent = '저장하고 확인'; }
   };
 }
 
