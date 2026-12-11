@@ -235,7 +235,10 @@ function viewSettings() {
     <div class="help">대본은 암호화되어 있어서 이 암호가 있어야 받을 수 있습니다. 한 번 넣으면 이 폰에 기억됩니다.</div>
     <div class="btns"><button class="btn" id="sSave">저장하고 확인</button></div>
   </div>
-  <div class="card"><div class="meta">폰에 저장된 대본: ${Object.keys(installed).length}개<span id="sUsage"></span></div></div></div>`;
+  <div class="card"><div class="meta">폰에 저장된 대본: ${Object.keys(installed).length}개<span id="sUsage"></span></div></div>
+  <div class="card" style="text-align:center"><h2>다른 폰에 설치하기</h2>
+    <img src="qr.png" alt="앱 주소 QR 코드" style="width:220px;max-width:70%;margin:8px auto;display:block">
+    <div class="meta">다른 폰 카메라로 이 QR 을 찍으면 앱이 열립니다</div></div></div>`;
   $('#sSource').value = settings.source;
   navigator.storage?.estimate?.().then((e) => { $('#sUsage') && ($('#sUsage').textContent = ` · 사용 중 ${mb(e.usage || 0)}`); });
   $('#sSave').onclick = async () => {
