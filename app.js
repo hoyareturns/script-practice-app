@@ -26,6 +26,9 @@ const opts = Object.assign(
   store.get('opts', {}),
 );
 const saveOpts = () => store.set('opts', opts);
+// 보기 잠금: 앱을 열면 항상 영어 보기. 한글·한+영은 암호를 넣어야 열리고, 앱을 닫으면(세션이 끝나면) 다시 잠긴다
+const isUnlocked = () => sessionStorage.getItem('sp.unlocked') === '1';
+if (!isUnlocked()) opts.mode = 'en';
 
 // ------------------------------------------------------------ 작은 도구
 
@@ -231,7 +234,7 @@ function viewSettings() {
     <label class="field">대본을 받을 곳</label>
     <select id="sSource"><option value="web">인터넷 (암호로 받기)</option><option value="local">이 컴퓨터 (시험용)</option></select>
     <label class="field">암호</label>
-    <input id="sPw" type="text" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="영어 소문자·숫자 8자리" value="${esc(settings.password)}">
+    <input id="sPw" type="password" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="${settings.password ? '저장되어 있음 (바꿀 때만 입력)' : '암호 8자리'}">
     <div class="help">대본은 암호화되어 있어서 이 암호가 있어야 받을 수 있습니다. 한 번 넣으면 이 폰에 기억됩니다.</div>
     <div class="btns"><button class="btn" id="sSave">저장하고 확인</button></div>
   </div>
@@ -242,16 +245,17 @@ function viewSettings() {
   $('#sSource').value = settings.source;
   navigator.storage?.estimate?.().then((e) => { $('#sUsage') && ($('#sUsage').textContent = ` · 사용 중 ${mb(e.usage || 0)}`); });
   $('#sSave').onclick = async () => {
+    const old = { ...settings };
     settings.source = $('#sSource').value;
-    settings.password = $('#sPw').value.trim().toLowerCase();
-    store.set('settings', settings);
+    settings.password = $('#sPw').value.trim().toLowerCase() || old.password;
     const btn = $('#sSave'); btn.disabled = true; btn.textContent = '확인 중…';
     try {
       const ix = await remote('index.json');
+      store.set('settings', settings); // 맞는 암호일 때만 저장
       remoteIndex = ix;
       toast(`확인 완료 · 받을 수 있는 대본 ${ix.packs.length}개`);
       location.hash = '#/library';
-    } catch (e) { toast(e.message, 5000); btn.disabled = false; btn.textContent = '저장하고 확인'; }
+    } catch (e) { Object.assign(settings, old); toast(e.message, 5000); btn.disabled = false; btn.textContent = '저장하고 확인'; }
   };
 }
 
@@ -273,9 +277,11 @@ async function viewPlay(id) {
   $('#pbar').hidden = false;
 
   const html = [`<div id="scenebar"><select id="sceneSel">${pack.scenes.map((sc) =>
-    `<option value="${sc.no}">S${sc.no} · ${esc(sc.ko || sc.en)}</option>`).join('')}</select></div><div id="script" class="${opts.showAct ? '' : 'hide-act'}">`];
+    `<option value="${sc.no}">S${sc.no} · ${esc(opts.mode === 'en' ? sc.en : sc.ko || sc.en)}</option>`).join('')}</select></div><div id="script" class="${opts.showAct ? '' : 'hide-act'}">`];
   for (const sc of pack.scenes) {
-    html.push(`<div class="scene-h" id="sc${sc.no}">S${sc.no} · ${esc(sc.ko || sc.en)}${sc.ko ? `<small>${esc(sc.en)}</small>` : ''}</div>`);
+    html.push(opts.mode === 'en'
+      ? `<div class="scene-h" id="sc${sc.no}">S${sc.no} · ${esc(sc.en)}</div>`
+      : `<div class="scene-h" id="sc${sc.no}">S${sc.no} · ${esc(sc.ko || sc.en)}${sc.ko ? `<small>${esc(sc.en)}</small>` : ''}</div>`);
     for (const it of sc.items) {
       if (it.t === 'act') html.push(`<div class="act">${opts.mode === 'en' || !it.ko ? `<span class="en">${esc(it.en)}</span>` : esc(it.ko)}</div>`);
       else if (it.t === 'song') html.push(`<div class="song">♪ 노래: <b>${esc(it.en)}</b> — 영화로 감상</div>`);
@@ -296,7 +302,33 @@ async function viewPlay(id) {
   else setStatus('대사를 누르면 영어로 읽어 줍니다');
 }
 
-function modeLabel() { return { ko: '한글', en: '영어', both: '한+영' }[opts.mode]; }
+function modeLabel() { return { ko: '한글', en: '영어', both: '한+영' }[opts.mode] + (isUnlocked() ? '' : ' 🔒'); }
+function setMode(m) {
+  if (m !== 'en' && !isUnlocked()) return askUnlock(m);
+  $('#sheet').hidden = true;
+  if (opts.mode === m) return;
+  opts.mode = m; saveOpts(); rerenderLines();
+}
+function askUnlock(m) {
+  $('#sheet .sheet-body').innerHTML = `<h3>한글 보기 열기</h3>
+    <div class="help">한글·한+영 보기는 암호를 넣어야 바뀝니다. 앱을 닫으면 다시 영어 보기로 돌아갑니다.</div>
+    <input id="ulPw" type="password" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="암호" style="width:100%;margin-top:10px">
+    <div class="btns"><button class="btn" id="ulOk" data-mode="${m}">열기</button><button class="btn light" id="sheetClose">취소</button></div>`;
+  $('#sheet').hidden = false;
+  setTimeout(() => $('#ulPw')?.focus(), 50);
+}
+async function tryUnlock(m) {
+  const pw = $('#ulPw').value.trim().toLowerCase();
+  if (!pw) return;
+  let ok = false;
+  if (settings.password) ok = pw === settings.password; // 대본을 받을 때 이미 확인된 암호
+  else { try { await getKey(pw); ok = true; } catch { /* 틀림 */ } }
+  if (!ok) { toast('암호가 맞지 않습니다.'); $('#ulPw').value = ''; $('#ulPw').focus(); return; }
+  sessionStorage.setItem('sp.unlocked', '1');
+  toast('한글 보기가 열렸습니다 · 앱을 닫으면 다시 잠깁니다', 3500);
+  $('#sheet').hidden = true;
+  opts.mode = m; saveOpts(); rerenderLines();
+}
 function lineHTML(it, k) {
   const role = P.pack.roles[splitRoles(it.role)[0]] || {};
   const ko = it.ko || it.en;
@@ -446,18 +478,18 @@ document.addEventListener('click', async (ev) => {
     case 'bPrev': { const k = Math.max(0, P.cur - 1); return P.playing ? run(k) : (select(k), run(k, { single: true })); }
     case 'bNext': { const k = Math.min(P.lines.length - 1, P.cur + 1); return P.playing ? run(k) : (select(k), run(k, { single: true })); }
     case 'bOpts': return openOptions();
-    case 'bMode': opts.mode = { ko: 'both', both: 'en', en: 'ko' }[opts.mode]; saveOpts(); return rerenderLines();
+    case 'bMode': return setMode({ en: 'ko', ko: 'both', both: 'en' }[opts.mode]);
+    case 'ulOk': return tryUnlock(t.dataset.mode);
     case 'sheetClose': $('#sheet').hidden = true; return;
   }
   if (t.dataset.opt) {
     const name = t.dataset.opt; let v = t.dataset.v;
     v = v === 'true' ? true : v === 'false' ? false : isNaN(+v) ? v : +v;
-    const changed = opts[name] !== v;
+    if (name === 'mode') return setMode(v);
     opts[name] = v; saveOpts();
     if (name === 'speed') P.audio.playbackRate = v;
     if (name === 'showAct') $('#script')?.classList.toggle('hide-act', !v);
     openOptions();
-    if (name === 'mode' && changed) { $('#sheet').hidden = true; rerenderLines(); }
     return;
   }
   if (t.dataset.role) {
@@ -468,6 +500,9 @@ document.addEventListener('click', async (ev) => {
   }
 });
 $('#sheet').addEventListener('click', (e) => { if (e.target.id === 'sheet') $('#sheet').hidden = true; });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.target.id === 'ulPw') tryUnlock($('#ulOk').dataset.mode);
+});
 document.addEventListener('change', (e) => {
   if (e.target.id === 'sceneSel') {
     const no = +e.target.value;
