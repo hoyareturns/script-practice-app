@@ -1,0 +1,468 @@
+'use strict';
+/* 대본 연습 앱
+ * - 대본 묶음(pack.json + 대사별 mp3)을 비공개 GitHub 저장소에서 받아 폰 안(Cache Storage)에 저장한다.
+ * - 대사를 누르면 미리 만들어 둔 영어 음성을 바로 재생한다. 인터넷이 없어도 된다.
+ * - 컴퓨터에서 시험할 때(localhost)는 저장소의 ../packs/ 에서 바로 읽는다.
+ */
+
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const CACHE = 'packs-v1';
+const KEY = (id, f) => `https://pack.local/${encodeURIComponent(id)}/${f}`;
+const isLocal = ['localhost', '127.0.0.1'].includes(location.hostname);
+
+// ------------------------------------------------------------ 저장해 두는 값
+
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('sp.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { localStorage.setItem('sp.' + k, JSON.stringify(v)); },
+};
+const settings = Object.assign(
+  { repo: 'hoyareturns/Eng_Skill_Up', branch: 'main', token: '', source: isLocal ? 'local' : 'github' },
+  store.get('settings', {}),
+);
+let installed = store.get('installed', {}); // id → {title, subtitle, version, files}
+const opts = Object.assign(
+  { mode: 'ko', showAct: true, cont: true, repeat: 1, speed: 1, myTurn: 'wait', gap: 0.4 },
+  store.get('opts', {}),
+);
+const saveOpts = () => store.set('opts', opts);
+
+// ------------------------------------------------------------ 작은 도구
+
+function toast(msg, ms = 2600) {
+  const t = $('#toast');
+  t.textContent = msg; t.hidden = false;
+  clearTimeout(toast._t); toast._t = setTimeout(() => (t.hidden = true), ms);
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const mb = (n) => (n / 1e6).toFixed(1) + ' MB';
+function splitRoles(role) {
+  return String(role).replace(/\((TOGETHER|VARIOUS)\)/g, '').split(/\/| & | AND /).map((x) => x.trim()).filter(Boolean);
+}
+function fmtLine(text) { // (괄호 연기 지시) 를 작게
+  return esc(text).replace(/\(([^)]*)\)/g, '<span class="paren">($1)</span>');
+}
+function setBar(title, { back = false, actions = '' } = {}) {
+  $('#title').textContent = title;
+  $('#back').hidden = !back;
+  $('#actions').innerHTML = actions;
+}
+
+// ------------------------------------------------------------ 받아 오기 (GitHub 또는 컴퓨터)
+
+function errText(status) {
+  return { 401: 'GitHub 키가 틀렸거나 만료됨', 403: '권한 없음 또는 요청이 너무 많음', 404: '파일이나 저장소를 찾을 수 없음' }[status] || '받기 실패';
+}
+async function remote(path, as = 'json') {
+  let res;
+  if (settings.source === 'local') {
+    res = await fetch(`../packs/${path}`, { cache: 'no-store' });
+  } else {
+    if (!settings.token) throw new Error('설정에서 GitHub 키를 먼저 넣어 주세요.');
+    const p = path.split('/').map(encodeURIComponent).join('/');
+    res = await fetch(`https://api.github.com/repos/${settings.repo}/contents/packs/${p}?ref=${encodeURIComponent(settings.branch)}`, {
+      headers: { Authorization: `Bearer ${settings.token}`, Accept: 'application/vnd.github.raw+json' },
+      cache: 'no-store',
+    });
+  }
+  if (!res.ok) throw new Error(`${errText(res.status)} (${res.status}, ${path})`);
+  return as === 'json' ? res.json() : res.blob();
+}
+async function retry(fn, n = 4) {
+  for (let i = 0; ; i++) {
+    try { return await fn(); } catch (e) { if (i >= n - 1) throw e; await sleep(800 * (i + 1)); }
+  }
+}
+
+// ------------------------------------------------------------ 폰 안 저장소
+
+async function loadPack(id) {
+  const c = await caches.open(CACHE);
+  const r = await c.match(KEY(id, 'pack.json'));
+  return r ? r.json() : null;
+}
+async function audioURL(id, file) {
+  const c = await caches.open(CACHE);
+  const r = await c.match(KEY(id, 'audio/' + file));
+  return r ? URL.createObjectURL(await r.blob()) : null;
+}
+async function downloadPack(id, onProgress) {
+  const pack = await retry(() => remote(`${id}/pack.json`));
+  const files = new Set();
+  pack.scenes.forEach((sc) => sc.items.forEach((it) => it.audio && files.add(it.audio)));
+  const c = await caches.open(CACHE);
+  const need = [];
+  for (const f of files) if (!(await c.match(KEY(id, 'audio/' + f)))) need.push(f);
+  let done = 0, next = 0;
+  onProgress(0, need.length);
+  async function worker() {
+    while (next < need.length) {
+      const f = need[next++];
+      const blob = await retry(() => remote(`${id}/audio/${f}`, 'blob'));
+      await c.put(KEY(id, 'audio/' + f), new Response(blob, { headers: { 'Content-Type': 'audio/mpeg' } }));
+      onProgress(++done, need.length);
+    }
+  }
+  await Promise.all(Array.from({ length: 6 }, worker));
+  const pre = KEY(id, 'audio/');
+  for (const req of await c.keys()) {
+    if (req.url.startsWith(pre) && !files.has(decodeURIComponent(req.url.slice(pre.length)))) await c.delete(req);
+  }
+  await c.put(KEY(id, 'pack.json'), new Response(JSON.stringify(pack), { headers: { 'Content-Type': 'application/json' } }));
+  installed[id] = { title: pack.title, subtitle: pack.subtitle, version: pack.version, files: files.size };
+  store.set('installed', installed);
+  if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
+  return pack;
+}
+async function removePack(id) {
+  const c = await caches.open(CACHE);
+  const pre = KEY(id, '');
+  for (const req of await c.keys()) if (req.url.startsWith(pre)) await c.delete(req);
+  delete installed[id];
+  store.set('installed', installed);
+}
+
+// ------------------------------------------------------------ 화면: 내 대본
+
+let remoteIndex = null; // 최근에 받은 대본 목록 (업데이트 표시용)
+
+async function viewHome() {
+  stopPlayer();
+  setBar('대본 연습', { actions: `<button class="pill" data-go="#/library">대본 받기</button><button class="icon" data-go="#/settings" aria-label="설정">⚙</button>` });
+  const ids = Object.keys(installed);
+  if (!ids.length) {
+    $('#view').innerHTML = `<div class="wrap"><div class="empty">아직 받은 대본이 없습니다.<br>위의 <b>대본 받기</b>를 눌러 주세요.<br><br>
+      ${settings.source === 'github' && !settings.token ? '처음이라면 먼저 ⚙ 설정에서 GitHub 키를 넣어 주세요.' : ''}</div></div>`;
+    return;
+  }
+  $('#view').innerHTML = `<div class="wrap">${ids.map((id) => {
+    const p = installed[id];
+    const pos = store.get('pos.' + id, null);
+    const newer = remoteIndex?.packs?.find((x) => x.id === id && x.version > p.version);
+    return `<div class="card"><h2>${esc(p.title)}${newer ? '<span class="badge">새 버전</span>' : ''}</h2>
+      <div class="meta">${esc(p.subtitle || '')} · 음성 ${p.files - 1}개${pos ? ` · 마지막 위치 ${pos}번 대사` : ''}</div>
+      <div class="btns"><button class="btn" data-go="#/play/${encodeURIComponent(id)}">${pos ? '이어서 연습' : '연습 시작'}</button></div></div>`;
+  }).join('')}</div>`;
+  if (!remoteIndex && (settings.source === 'local' || settings.token)) {
+    remote('index.json').then((ix) => { remoteIndex = ix; if (location.hash === '' || location.hash === '#/') viewHome(); }).catch(() => {});
+  }
+}
+
+// ------------------------------------------------------------ 화면: 대본 받기
+
+async function viewLibrary() {
+  stopPlayer();
+  setBar('대본 받기', { back: true });
+  $('#view').innerHTML = `<div class="wrap"><div class="empty">목록을 불러오는 중…</div></div>`;
+  try {
+    remoteIndex = await remote('index.json');
+  } catch (e) {
+    $('#view').innerHTML = `<div class="wrap"><div class="empty">${esc(e.message)}<br><br><button class="btn light" data-go="#/settings">설정 열기</button></div></div>`;
+    return;
+  }
+  const packs = remoteIndex.packs || [];
+  $('#view').innerHTML = `<div class="wrap">${packs.map((p) => {
+    const have = installed[p.id];
+    const state = !have ? '받기' : (p.version > have.version ? '업데이트' : '다시 받기');
+    return `<div class="card" data-id="${esc(p.id)}"><h2>${esc(p.title)}${have ? (p.version > have.version ? '<span class="badge">새 버전</span>' : '<span class="badge" style="background:#dcfce7;color:#166534">받음</span>') : ''}</h2>
+      <div class="meta">${esc(p.subtitle || '')}<br>대사 ${p.lines}줄 · 약 ${mb(p.size)} · 버전 ${esc(p.version)}</div>
+      <div class="progress" hidden><div></div></div>
+      <div class="btns"><button class="btn" data-act="get">${state}</button>${have ? `<button class="btn danger" data-act="del">지우기</button>` : ''}</div></div>`;
+  }).join('') || '<div class="empty">저장소에 대본이 없습니다.</div>'}</div>`;
+}
+
+async function onLibraryAction(btn) {
+  const card = btn.closest('.card'); const id = card.dataset.id; const act = btn.dataset.act;
+  if (act === 'del') {
+    if (!confirm('이 대본과 음성을 폰에서 지울까요? (다시 받을 수 있습니다)')) return;
+    await removePack(id); toast('지웠습니다'); return viewLibrary();
+  }
+  card.querySelectorAll('button').forEach((b) => (b.disabled = true));
+  const bar = card.querySelector('.progress'); bar.hidden = false;
+  try {
+    await downloadPack(id, (d, n) => {
+      bar.firstElementChild.style.width = (n ? (100 * d) / n : 100) + '%';
+      btn.textContent = n ? `받는 중 ${d}/${n}` : '정리 중…';
+    });
+    toast('다 받았습니다. 인터넷 없이도 연습할 수 있어요.');
+    location.hash = `#/play/${encodeURIComponent(id)}`;
+  } catch (e) {
+    toast(e.message, 5000);
+    viewLibrary();
+  }
+}
+
+// ------------------------------------------------------------ 화면: 설정
+
+function viewSettings() {
+  stopPlayer();
+  setBar('설정', { back: true });
+  $('#view').innerHTML = `<div class="wrap"><div class="card">
+    <label class="field">대본을 받을 곳</label>
+    <select id="sSource"><option value="github">GitHub 비공개 저장소</option><option value="local">이 컴퓨터 (시험용)</option></select>
+    <label class="field">저장소 (사용자/저장소)</label>
+    <input id="sRepo" type="text" autocapitalize="off" autocomplete="off" spellcheck="false" value="${esc(settings.repo)}">
+    <label class="field">브랜치</label>
+    <input id="sBranch" type="text" autocapitalize="off" autocomplete="off" spellcheck="false" value="${esc(settings.branch)}">
+    <label class="field">GitHub 키 (읽기 전용 토큰)</label>
+    <input id="sToken" type="password" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="github_pat_…" value="${esc(settings.token)}">
+    <div class="help">GitHub → Settings → Developer settings → Fine-grained tokens 에서 이 저장소만 고르고,
+      Repository permissions 의 <b>Contents: Read-only</b> 만 켜서 만든 키를 붙여 넣으세요. 키는 이 폰에만 저장됩니다.</div>
+    <div class="btns"><button class="btn" id="sSave">저장하고 연결 시험</button></div>
+  </div>
+  <div class="card"><div class="meta">폰에 저장된 대본: ${Object.keys(installed).length}개<span id="sUsage"></span></div></div></div>`;
+  $('#sSource').value = settings.source;
+  navigator.storage?.estimate?.().then((e) => { $('#sUsage') && ($('#sUsage').textContent = ` · 사용 중 ${mb(e.usage || 0)}`); });
+  $('#sSave').onclick = async () => {
+    settings.source = $('#sSource').value;
+    settings.repo = $('#sRepo').value.trim();
+    settings.branch = $('#sBranch').value.trim() || 'main';
+    settings.token = $('#sToken').value.trim();
+    store.set('settings', settings);
+    try {
+      const ix = await remote('index.json');
+      remoteIndex = ix;
+      toast(`연결 성공 · 대본 ${ix.packs.length}개`);
+    } catch (e) { toast(e.message, 5000); }
+  };
+}
+
+// ------------------------------------------------------------ 화면: 재생
+
+const P = {
+  id: null, pack: null, lines: [], cur: -1, playing: false, mine: new Set(),
+  audio: new Audio(), url: null, plays: 0, token: 0, wakeLock: null,
+};
+
+async function viewPlay(id) {
+  stopPlayer();
+  const pack = await loadPack(id);
+  if (!pack) { toast('폰에 없는 대본입니다. 먼저 받아 주세요.'); location.hash = '#/library'; return; }
+  P.id = id; P.pack = pack; P.lines = []; P.cur = -1;
+  P.mine = new Set(store.get('mine.' + id, []));
+  setBar(pack.title, { back: true, actions: `<button class="pill" id="bMode">${modeLabel()}</button>` });
+  document.body.classList.add('playing-view');
+  $('#pbar').hidden = false;
+
+  const html = [`<div id="scenebar"><select id="sceneSel">${pack.scenes.map((sc) =>
+    `<option value="${sc.no}">S${sc.no} · ${esc(sc.ko || sc.en)}</option>`).join('')}</select></div><div id="script" class="${opts.showAct ? '' : 'hide-act'}">`];
+  for (const sc of pack.scenes) {
+    html.push(`<div class="scene-h" id="sc${sc.no}">S${sc.no} · ${esc(sc.ko || sc.en)}${sc.ko ? `<small>${esc(sc.en)}</small>` : ''}</div>`);
+    for (const it of sc.items) {
+      if (it.t === 'act') html.push(`<div class="act">${opts.mode === 'en' || !it.ko ? `<span class="en">${esc(it.en)}</span>` : esc(it.ko)}</div>`);
+      else if (it.t === 'song') html.push(`<div class="song">♪ 노래: <b>${esc(it.en)}</b> — 영화로 감상</div>`);
+      else {
+        const k = P.lines.length;
+        P.lines.push({ ...it, scene: sc.no });
+        html.push(lineHTML(it, k));
+      }
+    }
+  }
+  html.push('</div>');
+  $('#view').innerHTML = html.join('');
+  markMine();
+
+  const pos = store.get('pos.' + id, null);
+  const k = pos ? P.lines.findIndex((l) => l.n === pos) : -1;
+  if (k >= 0) { select(k, { scroll: 'center' }); setStatus(`마지막 위치: ${pos}번 대사 — ▶ 를 누르면 여기서부터`); }
+  else setStatus('대사를 누르면 영어로 읽어 줍니다');
+}
+
+function modeLabel() { return { ko: '한글', en: '영어', both: '한+영' }[opts.mode]; }
+function lineHTML(it, k) {
+  const role = P.pack.roles[splitRoles(it.role)[0]] || {};
+  const ko = it.ko || it.en;
+  let main, sub = '';
+  if (opts.mode === 'en') main = fmtLine(it.en);
+  else { main = fmtLine(ko); if (opts.mode === 'both') sub = `<div class="en2">${fmtLine(it.en)}</div>`; }
+  const peek = opts.mode === 'ko' ? `<button class="peek" data-peek="${k}">EN</button>` : '';
+  return `<div class="ln${it.audio ? '' : ' noaudio'}" id="ln${k}" data-k="${k}">
+    <div class="who" style="color:${role.color || '#334155'}"><span class="no">${it.n}</span>${esc(it.role)}${role.ko ? ` · ${esc(role.ko)}` : ''}</div>
+    <div class="tx">${main}</div>${sub}${peek}</div>`;
+}
+function rerenderLines() { if (P.id) { const k = P.cur; viewPlay(P.id).then(() => k >= 0 && select(k, { scroll: 'center' })); } }
+function isMine(k) { return splitRoles(P.lines[k].role).some((r) => P.mine.has(r)); }
+function markMine() { P.lines.forEach((_, k) => $('#ln' + k)?.classList.toggle('mine', isMine(k))); }
+
+function setStatus(t, cls = '') { const s = $('#pstatus'); s.textContent = t; s.className = cls; }
+function select(k, { scroll = 'nearest' } = {}) {
+  if (P.cur >= 0) $('#ln' + P.cur)?.classList.remove('cur');
+  P.cur = k;
+  const el = $('#ln' + k);
+  if (!el) return;
+  el.classList.add('cur');
+  if (scroll) el.scrollIntoView({ block: scroll, behavior: scroll === 'center' ? 'auto' : 'smooth' });
+  const ln = P.lines[k];
+  store.set('pos.' + P.id, ln.n);
+  const sel = $('#sceneSel'); if (sel && sel.value != ln.scene) sel.value = ln.scene;
+}
+function setPlayBtn() { $('#bPlay').textContent = P.playing ? '⏸' : '▶'; }
+
+async function playAudio(file, token) {
+  if (P.url) URL.revokeObjectURL(P.url);
+  P.url = await audioURL(P.id, file);
+  if (token !== P.token) return false;
+  if (!P.url) { toast('음성 파일이 없습니다. 대본을 다시 받아 주세요.'); return false; }
+  P.audio.src = P.url;
+  P.audio.playbackRate = opts.speed;
+  await P.audio.play();
+  return true;
+}
+function audioDuration(file) {
+  return audioURL(P.id, file).then((u) => new Promise((res) => {
+    if (!u) return res(2);
+    const a = new Audio(); a.preload = 'metadata'; a.src = u;
+    a.onloadedmetadata = () => { res(isFinite(a.duration) ? a.duration : 2); URL.revokeObjectURL(u); };
+    a.onerror = () => res(2);
+  }));
+}
+
+/* k 번째 대사를 처리한다. single=true 면 그 대사만 (눌러서 듣기) */
+async function run(k, { single = false } = {}) {
+  const token = ++P.token;
+  P.audio.pause();
+  if (k < 0 || k >= P.lines.length) { P.playing = false; setPlayBtn(); setStatus('끝'); return; }
+  select(k);
+  const ln = P.lines[k];
+  const who = `${ln.n}번 · ${ln.role}`;
+
+  if (!single && P.playing && isMine(k) && opts.myTurn !== 'play') {
+    if (opts.myTurn === 'stop') {
+      P.playing = false; setPlayBtn();
+      setStatus(`내 차례 (${who}) — 말한 뒤 ▶`, 'myturn');
+      return;
+    }
+    const sec = ln.audio ? (await audioDuration(ln.audio)) / opts.speed * 1.3 + 1 : 3;
+    if (token !== P.token) return;
+    for (let left = Math.ceil(sec); left > 0; left--) {
+      setStatus(`내 차례 (${who}) — ${left}초`, 'myturn');
+      await sleep(1000); if (token !== P.token) return;
+    }
+    return advance(k, token);
+  }
+
+  if (!ln.audio) { setStatus(`${who} (읽을 영어 없음)`); if (!single && P.playing) { await sleep(600); if (token === P.token) advance(k, token); } return; }
+  setStatus(`${who} 재생 중`);
+  P.plays = 0;
+  P.onEnd = async () => {
+    if (token !== P.token) return;
+    P.plays++;
+    if (P.plays < opts.repeat) { await sleep(500); if (token === P.token) P.audio.play(); return; }
+    setStatus(`${who}`);
+    if (single && !P.playing) return;
+    if (P.playing && opts.cont) { await sleep(opts.gap * 1000); if (token === P.token) advance(k, token); }
+    else { P.playing = false; setPlayBtn(); }
+  };
+  try { await playAudio(ln.audio, token); } catch (e) { P.playing = false; setPlayBtn(); setStatus('재생 실패: ' + e.message); }
+}
+function advance(k, token) { if (token === P.token && P.playing) run(k + 1); }
+P.audio.addEventListener('ended', () => P.onEnd && P.onEnd());
+
+function startPlaying(k) {
+  P.playing = true; setPlayBtn(); wake(true);
+  run(k);
+}
+function pause() { P.playing = false; P.token++; P.audio.pause(); setPlayBtn(); setStatus('멈춤'); wake(false); }
+function stopPlayer() {
+  P.playing = false; P.token++; P.audio.pause(); P.id = null; wake(false);
+  document.body.classList.remove('playing-view');
+  $('#pbar').hidden = true;
+}
+async function wake(on) {
+  try {
+    if (on && !P.wakeLock && navigator.wakeLock) P.wakeLock = await navigator.wakeLock.request('screen');
+    if (!on && P.wakeLock) { await P.wakeLock.release(); P.wakeLock = null; }
+  } catch { /* 화면 켜 두기를 못 해도 재생은 된다 */ }
+}
+
+function openOptions() {
+  const roles = Object.entries(P.pack.roles).sort((a, b) => b[1].lines - a[1].lines);
+  const seg = (name, list) => `<div class="seg">${list.map(([v, t]) =>
+    `<button class="pill${String(opts[name]) === String(v) ? ' on' : ''}" data-opt="${name}" data-v="${v}">${t}</button>`).join('')}</div>`;
+  $('#sheet .sheet-body').innerHTML = `<h3>재생 설정</h3>
+    <div class="opt"><div>보기</div>${seg('mode', [['ko', '한글'], ['en', '영어'], ['both', '한글+영어']])}</div>
+    <div class="opt"><div>연속 재생</div>${seg('cont', [[true, '다음 대사로 이어서'], [false, '한 줄씩']])}</div>
+    <div class="opt"><div>한 대사 반복</div>${seg('repeat', [[1, '1번'], [2, '2번'], [3, '3번']])}</div>
+    <div class="opt"><div>빠르기</div>${seg('speed', [[0.75, '0.75'], [0.9, '0.9'], [1, '1.0'], [1.15, '1.15']])}</div>
+    <div class="opt"><div>대사 사이 쉬는 시간</div>${seg('gap', [[0.2, '짧게'], [0.4, '보통'], [1.2, '길게']])}</div>
+    <div class="opt"><div>지문</div>${seg('showAct', [[true, '보이기'], [false, '숨기기']])}</div>
+    <div class="opt"><div>내 배역 (노란 칸) — 여러 개 고를 수 있어요</div>
+      <div class="roles">${roles.map(([r, v]) => `<button class="pill${P.mine.has(r) ? ' on' : ''}" data-role="${esc(r)}">${esc(r)}${v.ko ? ' ' + esc(v.ko) : ''} <small>${v.lines}</small></button>`).join('')}</div></div>
+    <div class="opt"><div>내 차례가 오면</div>${seg('myTurn', [['wait', '말할 시간만큼 기다림'], ['stop', '멈춤'], ['play', '그대로 읽어 줌']])}</div>
+    <div class="btns"><button class="btn" id="sheetClose" style="width:100%">닫기</button></div>`;
+  $('#sheet').hidden = false;
+}
+
+// ------------------------------------------------------------ 이벤트
+
+document.addEventListener('click', async (ev) => {
+  const t = ev.target.closest('button, .ln, [data-go]');
+  if (!t) return;
+  if (t.dataset.go) { location.hash = t.dataset.go; return; }
+  if (t.id === 'back') { history.length > 1 ? history.back() : (location.hash = '#/'); return; }
+  if (t.dataset.act) return onLibraryAction(t);
+  if (t.dataset.peek) { // 한글 보기에서 영어 살짝 보기
+    const ln = P.lines[+t.dataset.peek]; const box = t.closest('.ln');
+    const ex = box.querySelector('.en2');
+    if (ex) ex.remove(); else box.querySelector('.tx').insertAdjacentHTML('afterend', `<div class="en2">${fmtLine(ln.en)}</div>`);
+    return;
+  }
+  if (t.classList.contains('ln')) { // 대사를 누르면 그 대사부터 읽기
+    const k = +t.dataset.k;
+    if (opts.cont) { P.playing = true; setPlayBtn(); wake(true); run(k, { single: true }); }
+    else { P.playing = false; setPlayBtn(); run(k, { single: true }); }
+    return;
+  }
+  switch (t.id) {
+    case 'bPlay': return P.playing ? pause() : startPlaying(P.cur >= 0 ? P.cur : 0);
+    case 'bPrev': { const k = Math.max(0, P.cur - 1); return P.playing ? run(k) : (select(k), run(k, { single: true })); }
+    case 'bNext': { const k = Math.min(P.lines.length - 1, P.cur + 1); return P.playing ? run(k) : (select(k), run(k, { single: true })); }
+    case 'bOpts': return openOptions();
+    case 'bMode': opts.mode = { ko: 'both', both: 'en', en: 'ko' }[opts.mode]; saveOpts(); return rerenderLines();
+    case 'sheetClose': $('#sheet').hidden = true; return;
+  }
+  if (t.dataset.opt) {
+    const name = t.dataset.opt; let v = t.dataset.v;
+    v = v === 'true' ? true : v === 'false' ? false : isNaN(+v) ? v : +v;
+    const changed = opts[name] !== v;
+    opts[name] = v; saveOpts();
+    if (name === 'speed') P.audio.playbackRate = v;
+    if (name === 'showAct') $('#script')?.classList.toggle('hide-act', !v);
+    openOptions();
+    if (name === 'mode' && changed) { $('#sheet').hidden = true; rerenderLines(); }
+    return;
+  }
+  if (t.dataset.role) {
+    const r = t.dataset.role;
+    P.mine.has(r) ? P.mine.delete(r) : P.mine.add(r);
+    store.set('mine.' + P.id, [...P.mine]);
+    markMine(); openOptions();
+  }
+});
+$('#sheet').addEventListener('click', (e) => { if (e.target.id === 'sheet') $('#sheet').hidden = true; });
+document.addEventListener('change', (e) => {
+  if (e.target.id === 'sceneSel') {
+    const no = +e.target.value;
+    $('#sc' + no)?.scrollIntoView({ block: 'start' });
+    const k = P.lines.findIndex((l) => l.scene >= no);
+    if (k >= 0) { const playing = P.playing; if (playing) run(k); else select(k, { scroll: false }); }
+  }
+});
+
+// ------------------------------------------------------------ 길 찾기
+
+async function route() {
+  $('#sheet').hidden = true;
+  const h = location.hash || '#/';
+  try {
+    if (h.startsWith('#/play/')) return await viewPlay(decodeURIComponent(h.slice(7)));
+    if (h === '#/library') return await viewLibrary();
+    if (h === '#/settings') return viewSettings();
+    return await viewHome();
+  } catch (e) { toast(e.message, 5000); }
+}
+window.addEventListener('hashchange', route);
+route();
+
+if ('serviceWorker' in navigator && !isLocal) navigator.serviceWorker.register('sw.js').catch(() => {});
