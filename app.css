@@ -84,3 +84,27 @@ input[type=text], input[type=password], select { width: 100%; padding: 11px 12px
 
 #toast { position: fixed; left: 50%; bottom: calc(var(--pbar-h) + 20px); transform: translateX(-50%); background: #0f172a; color: #fff;
   padding: 10px 16px; border-radius: 10px; font-size: 14px; z-index: 30; max-width: 90vw; text-align: center; }
+
+/* ---------- 인쇄·PDF 저장 (A4) ---------- */
+#print { display: none; }
+@media print {
+  @page { size: A4; margin: 14mm 13mm 14mm 13mm; }
+  body > *:not(#print) { display: none !important; }
+  body { background: #fff; padding: 0; }
+  #print { display: block; color: #000; font-size: 11pt; line-height: 1.45; }
+  .pr-title { font-size: 15pt; border-bottom: 2px solid #000; padding-bottom: 4px; margin-bottom: 8px; }
+  .pr-meta { font-size: 9pt; color: #444; margin-top: 2px; }
+  .pr-sc { font-weight: 700; font-size: 11.5pt; background: #e5e7eb; padding: 3px 6px; margin: 12px 0 5px; break-after: avoid;
+    -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .pr-sc small { font-weight: 400; font-size: 8.5pt; color: #444; margin-left: 4px; }
+  .pr-act { font-size: 9.5pt; color: #333; margin: 2px 0 2px 30mm; }
+  .pr-song { font-size: 9.5pt; margin: 4px 0 4px 30mm; font-style: italic; }
+  .pr-ln { display: grid; grid-template-columns: 29mm 1fr; column-gap: 3mm; margin: 3px 0; break-inside: avoid; padding: 1px 0; }
+  .pr-who { font-weight: 700; font-size: 9.5pt; padding-top: 1px; }
+  .pr-who span { font-weight: 400; color: #666; font-size: 8pt; }
+  .pr-who small { display: block; font-weight: 400; font-size: 8pt; color: #444; }
+  .pr-sub { font-size: 9.5pt; color: #333; }
+  .pr-tx .paren { font-style: italic; font-size: .85em; color: #444; }
+  .pr-ln.mine { background: #fef3c7; border-left: 3px solid #d97706; padding-left: 3px; margin-left: -6px;
+    -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+}

@@ -1,7 +1,7 @@
 /* 앱 화면 파일을 폰에 저장해 두어 인터넷 없이도 열리게 한다.
  * 인터넷이 되면 항상 새 파일을 먼저 받고(업데이트 반영), 안 되면 저장해 둔 것을 쓴다.
  * 대본·음성(pack.local)과 GitHub 요청은 여기서 건드리지 않는다. */
-const SHELL = 'shell-v5';
+const SHELL = 'shell-v6';
 const FILES = ['./', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'qr.png'];
 
 self.addEventListener('install', (e) => {

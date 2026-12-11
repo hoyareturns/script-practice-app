@@ -452,8 +452,47 @@ function openOptions() {
     <div class="opt"><div>내 배역 (노란 칸) — 여러 개 고를 수 있어요</div>
       <div class="roles">${roles.map(([r, v]) => `<button class="pill${P.mine.has(r) ? ' on' : ''}" data-role="${esc(r)}">${esc(r)}${v.ko ? ' ' + esc(v.ko) : ''} <small>${v.lines}</small></button>`).join('')}</div></div>
     <div class="opt"><div>내 차례가 오면</div>${seg('myTurn', [['wait', '말할 시간만큼 기다림'], ['stop', '멈춤'], ['play', '그대로 읽어 줌']])}</div>
+    <div class="opt"><div>인쇄·PDF 저장 — 지금 보기 설정 그대로</div>
+      <div class="seg"><button class="pill" data-print="scene">지금 장면</button><button class="pill" data-print="all">대본 전체</button></div></div>
     <div class="btns"><button class="btn" id="sheetClose" style="width:100%">닫기</button></div>`;
   $('#sheet').hidden = false;
+}
+
+/* 인쇄·PDF 저장: 지금 화면의 보기 설정(대사 언어, 지문 언어·보이기, 내 배역)을 그대로 종이 모양으로 만들어
+ * 브라우저 인쇄 창을 연다. 안드로이드 크롬에서는 프린터 대신 'PDF로 저장' 을 고르면 파일이 된다. */
+function printScript(range) {
+  const pack = P.pack; if (!pack) return;
+  const sceneNo = +($('#sceneSel')?.value || 1);
+  const scenes = range === 'scene' ? pack.scenes.filter((sc) => sc.no === sceneNo) : pack.scenes;
+  const modeTxt = { en: '영어 대사', ko: '한글 대사', both: '한글+영어 대사' }[opts.mode];
+  const actTxt = !opts.showAct ? '지문 숨김' : actKo() ? '한글 지문' : '영어 지문';
+  const mine = [...P.mine];
+  const h = [`<div class="pr-title"><b>${esc(pack.title)}</b> ${range === 'scene' ? `· S${sceneNo}` : '· 전체 대본'}
+    <div class="pr-meta">${modeTxt} · ${actTxt}${mine.length ? ` · 내 배역: ${mine.map(esc).join(', ')}` : ''}</div></div>`];
+  for (const sc of scenes) {
+    h.push(`<div class="pr-sc">S${sc.no} · ${esc(actKo() ? sc.ko || sc.en : sc.en)}${actKo() && sc.ko ? ` <small>${esc(sc.en)}</small>` : ''}</div>`);
+    for (const it of sc.items) {
+      if (it.t === 'act') { if (opts.showAct) h.push(`<div class="pr-act">${esc(actKo() && it.ko ? it.ko : it.en)}</div>`); continue; }
+      if (it.t === 'song') { h.push(`<div class="pr-song">♪ 노래: ${esc(it.en)}</div>`); continue; }
+      const role = pack.roles[splitRoles(it.role)[0]] || {};
+      const isM = splitRoles(it.role).some((r) => P.mine.has(r));
+      const ko = it.ko || it.en;
+      const main = opts.mode === 'en' ? fmtLine(it.en) : fmtLine(ko);
+      const sub = opts.mode === 'both' ? `<div class="pr-sub">${fmtLine(it.en)}</div>` : '';
+      h.push(`<div class="pr-ln${isM ? ' mine' : ''}"><div class="pr-who"><span>${it.n}</span> ${esc(it.role)}${role.ko ? `<small>${esc(role.ko)}</small>` : ''}</div>
+        <div class="pr-tx">${main}${sub}</div></div>`);
+    }
+  }
+  let box = $('#print');
+  if (!box) { box = document.createElement('div'); box.id = 'print'; document.body.appendChild(box); }
+  box.innerHTML = h.join('');
+  // 'PDF로 저장' 할 때 파일 이름: <제목>_연습대본_<범위>
+  const oldTitle = document.title;
+  document.title = `${pack.title.replace(/\s+/g, '_')}_연습대본_${range === 'scene' ? 'S' + sceneNo : '전체'}`;
+  $('#sheet').hidden = true;
+  const done = () => { document.title = oldTitle; box.innerHTML = ''; window.removeEventListener('afterprint', done); };
+  window.addEventListener('afterprint', done);
+  setTimeout(() => window.print(), 100);
 }
 
 // ------------------------------------------------------------ 이벤트
@@ -485,6 +524,7 @@ document.addEventListener('click', async (ev) => {
     case 'ulOk': return tryUnlock(t.dataset.mode);
     case 'sheetClose': $('#sheet').hidden = true; return;
   }
+  if (t.dataset.print) return printScript(t.dataset.print);
   if (t.dataset.opt) {
     const name = t.dataset.opt; let v = t.dataset.v;
     v = v === 'true' ? true : v === 'false' ? false : isNaN(+v) ? v : +v;
