@@ -22,10 +22,12 @@ const settings = Object.assign({ password: '', source: isLocal ? 'local' : 'web'
 if (settings.source === 'github') settings.source = 'web'; // 예전 방식(GitHub 키) 설정에서 넘어온 경우
 let installed = store.get('installed', {}); // id → {title, subtitle, version, files}
 const opts = Object.assign(
-  { mode: 'ko', showAct: true, cont: true, repeat: 1, speed: 1, myTurn: 'wait', gap: 0.4 },
+  { mode: 'ko', actLang: 'ko', showAct: true, cont: true, repeat: 1, speed: 1, myTurn: 'wait', gap: 0.4 },
   store.get('opts', {}),
 );
 const saveOpts = () => store.set('opts', opts);
+// 지문·장면 이름 언어: 기본은 한글 (영어 보기에서도). 설정에서 '영어'를 고르면 대사처럼 영어로
+const actKo = () => opts.mode !== 'en' || opts.actLang === 'ko';
 // 보기 잠금: 앱을 열면 항상 영어 보기. 한글·한+영은 암호를 넣어야 열리고, 앱을 닫으면(세션이 끝나면) 다시 잠긴다
 const isUnlocked = () => sessionStorage.getItem('sp.unlocked') === '1';
 if (!isUnlocked()) opts.mode = 'en';
@@ -277,13 +279,13 @@ async function viewPlay(id) {
   $('#pbar').hidden = false;
 
   const html = [`<div id="scenebar"><select id="sceneSel">${pack.scenes.map((sc) =>
-    `<option value="${sc.no}">S${sc.no} · ${esc(opts.mode === 'en' ? sc.en : sc.ko || sc.en)}</option>`).join('')}</select></div><div id="script" class="${opts.showAct ? '' : 'hide-act'}">`];
+    `<option value="${sc.no}">S${sc.no} · ${esc(actKo() ? sc.ko || sc.en : sc.en)}</option>`).join('')}</select></div><div id="script" class="${opts.showAct ? '' : 'hide-act'}">`];
   for (const sc of pack.scenes) {
-    html.push(opts.mode === 'en'
+    html.push(!actKo()
       ? `<div class="scene-h" id="sc${sc.no}">S${sc.no} · ${esc(sc.en)}</div>`
       : `<div class="scene-h" id="sc${sc.no}">S${sc.no} · ${esc(sc.ko || sc.en)}${sc.ko ? `<small>${esc(sc.en)}</small>` : ''}</div>`);
     for (const it of sc.items) {
-      if (it.t === 'act') html.push(`<div class="act">${opts.mode === 'en' || !it.ko ? `<span class="en">${esc(it.en)}</span>` : esc(it.ko)}</div>`);
+      if (it.t === 'act') html.push(`<div class="act">${!actKo() || !it.ko ? `<span class="en">${esc(it.en)}</span>` : esc(it.ko)}</div>`);
       else if (it.t === 'song') html.push(`<div class="song">♪ 노래: <b>${esc(it.en)}</b> — 영화로 감상</div>`);
       else {
         const k = P.lines.length;
@@ -446,6 +448,7 @@ function openOptions() {
     <div class="opt"><div>빠르기</div>${seg('speed', [[0.75, '0.75'], [0.9, '0.9'], [1, '1.0'], [1.15, '1.15']])}</div>
     <div class="opt"><div>대사 사이 쉬는 시간</div>${seg('gap', [[0.2, '짧게'], [0.4, '보통'], [1.2, '길게']])}</div>
     <div class="opt"><div>지문</div>${seg('showAct', [[true, '보이기'], [false, '숨기기']])}</div>
+    <div class="opt"><div>영어 보기일 때 지문·장면 이름</div>${seg('actLang', [['ko', '한글'], ['en', '영어']])}</div>
     <div class="opt"><div>내 배역 (노란 칸) — 여러 개 고를 수 있어요</div>
       <div class="roles">${roles.map(([r, v]) => `<button class="pill${P.mine.has(r) ? ' on' : ''}" data-role="${esc(r)}">${esc(r)}${v.ko ? ' ' + esc(v.ko) : ''} <small>${v.lines}</small></button>`).join('')}</div></div>
     <div class="opt"><div>내 차례가 오면</div>${seg('myTurn', [['wait', '말할 시간만큼 기다림'], ['stop', '멈춤'], ['play', '그대로 읽어 줌']])}</div>
@@ -489,6 +492,7 @@ document.addEventListener('click', async (ev) => {
     opts[name] = v; saveOpts();
     if (name === 'speed') P.audio.playbackRate = v;
     if (name === 'showAct') $('#script')?.classList.toggle('hide-act', !v);
+    if (name === 'actLang') { $('#sheet').hidden = true; return rerenderLines(); }
     openOptions();
     return;
   }
